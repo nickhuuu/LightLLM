@@ -1,4 +1,4 @@
-"""Incremental detokenization must ignore virtual image/audio cache IDs."""
+"""Regression tests for incremental detokenization across token boundaries."""
 
 import unittest
 from types import SimpleNamespace
@@ -39,11 +39,11 @@ class TestDetokenization(unittest.TestCase):
         )
         return DecodeReq(req)
 
-    def decode_stream(self, decode_req, output_ids):
+    def decode_stream(self, decode_req, output_ids, eos_ids=None):
         pieces = []
         for token_id in output_ids:
             decode_req.output_ids.append(token_id)
-            pieces.append(decode_token(self.tokenizer, decode_req, token_id, []))
+            pieces.append(decode_token(self.tokenizer, decode_req, token_id, eos_ids or []))
         return pieces
 
     def test_init_leaves_long_prompt_in_shared_memory(self):
@@ -111,6 +111,36 @@ class TestDetokenization(unittest.TestCase):
                         spaces_between_special_tokens=add_spaces,
                     )
                     self.assertEqual("".join(self.decode_stream(decode_req, output_ids)), expected)
+
+    def test_hidden_eos_does_not_reappear_in_later_chunks(self):
+        self.tokenizer.add_special_tokens({"eos_token": "<eos>"})
+        eos = self.tokenizer.eos_token_id
+        prompt_ids = [2 ** 40, eos]
+        output_ids = [eos, eos] + self.tokenizer.encode("AB", add_special_tokens=False)
+        req = self.make_decode_req(prompt_ids, output_ids, ignore_eos=True, skip_special_tokens=False)
+
+        with patch.object(self.tokenizer, "decode", wraps=self.tokenizer.decode) as decode:
+            pieces = self.decode_stream(req, output_ids, [eos])
+        self.assertEqual(pieces, ["", "", "A", "B"])
+        self.assertEqual(decode.call_args_list[0].args[0], [eos])  # Keep the prompt EOS as context.
+        self.assertEqual(req.read_offset, len(prompt_ids) + len(output_ids))
+        self.assertEqual(req.output_ids, output_ids)
+        np.testing.assert_array_equal(req.req.shm_prompt_ids.arr, prompt_ids + output_ids)
+
+    def test_hidden_eos_does_not_split_partial_utf8(self):
+        self.tokenizer.add_special_tokens({"eos_token": "<eos>"})
+        eos = self.tokenizer.eos_token_id
+        output_ids = self.tokenizer.encode("你A", add_special_tokens=False)
+        output_ids.insert(1, eos)
+        req = self.make_decode_req([], output_ids, ignore_eos=True, skip_special_tokens=False)
+        self.assertEqual(self.decode_stream(req, output_ids, [eos]), ["", "", "", "你", "A"])
+
+    def test_print_eos_token_preserves_visible_eos(self):
+        self.tokenizer.add_special_tokens({"eos_token": "<eos>"})
+        eos = self.tokenizer.eos_token_id
+        output_ids = [eos] + self.tokenizer.encode("A", add_special_tokens=False)
+        req = self.make_decode_req([], output_ids, ignore_eos=True, skip_special_tokens=False, print_eos_token=True)
+        self.assertEqual(self.decode_stream(req, output_ids, [eos]), ["<eos>", "A"])
 
     def test_text_only_prompt(self):
         prompt_ids = self.tokenizer.encode("prompt", add_special_tokens=False)

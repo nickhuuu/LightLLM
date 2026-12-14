@@ -5,6 +5,15 @@ from lightllm.server.embed_cache.utils import MULTIMODAL_TOKEN_ID_START
 from .decode_req import DecodeReq
 
 
+def _visible_tokens(tokens: List[int], decode_req: DecodeReq, hidden_eos: List[int]) -> List[int]:
+    # Both windows start at prefix_offset. Use raw positions so virtual IDs don't shift the prompt boundary.
+    return [
+        token_id
+        for position, token_id in enumerate(tokens, decode_req.prefix_offset)
+        if token_id < MULTIMODAL_TOKEN_ID_START and (position < decode_req.input_len or token_id not in hidden_eos)
+    ]
+
+
 def decode_token(
     tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
     decode_req: DecodeReq,
@@ -12,8 +21,8 @@ def decode_token(
     eos_id: List[int],
 ) -> str:
 
-    is_eos_id = new_token_id in eos_id
-    if is_eos_id and not decode_req.req.sample_params.print_eos_token:
+    hidden_eos = [] if decode_req.req.sample_params.print_eos_token else eos_id
+    if new_token_id in hidden_eos:
         return ""
 
     prefix_tokens, read_tokens = decode_req.get_decode_tokens()
@@ -27,12 +36,13 @@ def decode_token(
     # 1. 只过滤本次传给 tokenizer 的局部列表，不修改共享内存或 output_ids。
     #    prefix_offset/read_offset 和 input_len 都基于原始 token 序列（包含虚拟 ID）；
     #    不能用过滤后的 token 数推进 offset，否则后续会读取错误的位置，导致输出丢失或重复。
-    # 2. 只移除预留范围内的虚拟 ID，普通文本、added token 和 special token 应保留，
+    # 2. 隐藏的 EOS 仍在原始序列中，后续窗口也要过滤它，但 prompt 中的 EOS 要保留。
+    #    除虚拟 ID 和隐藏的生成 EOS 外，普通文本、added token 和 special token 应保留，
     #    由 tokenizer 及 skip_special_tokens 等参数决定如何解码；不能按 vocab_size 过滤，
     #    因为 added token 的合法 ID 可能超出基础词表大小。
     # 3. 这里的边界必须与图片/音频虚拟 ID 分配器一致，统一使用共享常量。
-    prefix_tokens = [token_id for token_id in prefix_tokens if token_id < MULTIMODAL_TOKEN_ID_START]
-    read_tokens = [token_id for token_id in read_tokens if token_id < MULTIMODAL_TOKEN_ID_START]
+    prefix_tokens = _visible_tokens(prefix_tokens, decode_req, hidden_eos)
+    read_tokens = _visible_tokens(read_tokens, decode_req, hidden_eos)
     prefix_text = tokenizer.decode(
         prefix_tokens,
         skip_special_tokens=decode_req.req.sample_params.skip_special_tokens,
